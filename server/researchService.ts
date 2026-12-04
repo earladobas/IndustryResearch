@@ -5,7 +5,12 @@ import {
 } from '../src/data/allowedIndustries.ts';
 
 const LITE_MODEL = 'gemini-3.1-flash-lite';
-const GROQ_MODELS = ['llama-3.3-70b-versatile', 'llama-3.1-8b-instant'] as const;
+const GROQ_MODELS = [
+  'llama-3.3-70b-versatile',
+  'llama-3.1-8b-instant',
+  'openai/gpt-oss-20b',
+  'openai/gpt-oss-120b',
+] as const;
 const CLOUDFLARE_AI_MODEL = '@cf/meta/llama-3.1-8b-instruct';
 
 export type ResearchMode = 'fast' | 'grounded';
@@ -136,6 +141,24 @@ function extractCleanErrorMessage(err: unknown): string {
   return raw;
 }
 
+function extractRetryWindow(message: string): string | null {
+  const match = message.match(/retry in\s+(?:(\d+)h)?(?:(\d+)m)?(?:([\d.]+)s)?/i);
+  if (!match) return null;
+  const hours = match[1] ? Number(match[1]) : 0;
+  const minutes = match[2] ? Number(match[2]) : 0;
+  const seconds = match[3] ? Math.ceil(Number(match[3])) : 0;
+  if (hours > 0) {
+    return minutes > 0 ? `${hours}h ${minutes}m` : `${hours}h`;
+  }
+  if (minutes > 0) {
+    return `${minutes}m`;
+  }
+  if (seconds > 0) {
+    return `${seconds}s`;
+  }
+  return null;
+}
+
 function isQuotaOrRateError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err);
   return msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED');
@@ -175,43 +198,123 @@ async function withTransientRetry<T>(fn: () => Promise<T>, maxRetries = 1): Prom
   throw lastError;
 }
 
+interface GroqOutcome {
+  attempted: boolean;
+  parsed: Record<string, unknown> | null;
+  error: string | null;
+  status: number | null;
+}
+
+function extractGroqErrorMessage(rawBody: string, status: number): string {
+  try {
+    const parsed = JSON.parse(rawBody) as {
+      error?: { message?: string; code?: string };
+    };
+    const msg = parsed?.error?.message?.trim();
+    if (msg) {
+      return msg.length > 180 ? `${msg.slice(0, 177)}...` : msg;
+    }
+  } catch {
+    // Ignore non-JSON body
+  }
+  const trimmed = rawBody.trim();
+  if (trimmed) {
+    return trimmed.length > 180 ? `${trimmed.slice(0, 177)}...` : trimmed;
+  }
+  return `HTTP ${status}`;
+}
+
+async function sendGroqRequest(params: {
+  apiKey: string;
+  model: string;
+  systemPrompt: string;
+  userPrompt: string;
+  isBatch: boolean;
+  useJsonFormat: boolean;
+}): Promise<Response> {
+  const payload: Record<string, unknown> = {
+    model: params.model,
+    temperature: 0.1,
+    max_tokens: params.isBatch ? 2000 : 350,
+    messages: [
+      { role: 'system', content: params.systemPrompt },
+      { role: 'user', content: params.userPrompt },
+    ],
+  };
+
+  if (params.useJsonFormat) {
+    payload.response_format = { type: 'json_object' };
+  }
+
+  return fetch('https://api.groq.com/openai/v1/chat/completions', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${params.apiKey}`,
+      'User-Agent': 'EarlsIndustryFinder/1.0',
+    },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(params.isBatch ? 25000 : 15000),
+  });
+}
+
 async function tryGroqClassification(params: {
   prompt: string;
   isBatch: boolean;
   groqApiKey?: string;
-}): Promise<Record<string, unknown> | null> {
+}): Promise<GroqOutcome> {
   const apiKey = params.groqApiKey?.trim() || process.env.GROQ_API_KEY?.trim();
   if (!apiKey) {
-    return null;
+    return { attempted: false, parsed: null, error: null, status: null };
   }
 
   const jsonContract = params.isBatch
     ? 'Return ONLY a JSON object with shape {"results":[{"itemIndex":0,"officialName":"...","primaryIndustry":"...","confidence":"High|Medium|Low","notes":"..."}]}.'
     : 'Return ONLY a JSON object with shape {"officialName":"...","primaryIndustry":"...","confidence":"High|Medium|Low","notes":"..."}.';
+  const systemPrompt = `${SYSTEM_INSTRUCTION}\n\n${jsonContract}`;
+
+  let lastError: string | null = null;
+  let lastStatus: number | null = null;
 
   for (const model of GROQ_MODELS) {
     try {
-      const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${apiKey}`,
-        },
-        body: JSON.stringify({
-          model,
-          temperature: 0.1,
-          response_format: { type: 'json_object' },
-          messages: [
-            { role: 'system', content: `${SYSTEM_INSTRUCTION}\n\n${jsonContract}` },
-            { role: 'user', content: params.prompt },
-          ],
-        }),
-        signal: AbortSignal.timeout(8000),
+      let res = await sendGroqRequest({
+        apiKey,
+        model,
+        systemPrompt,
+        userPrompt: params.prompt,
+        isBatch: params.isBatch,
+        useJsonFormat: true,
       });
 
+      // Groq's strict json_object mode can reject valid prompts with 400 json_validate_failed;
+      // retry once without response_format since parseJsonSafely handles extraction.
+      if (res.status === 400) {
+        const firstErrText = await res.text();
+        console.warn(
+          `[groq] HTTP 400 for ${model} (json_object), retrying plain text JSON:`,
+          extractGroqErrorMessage(firstErrText, 400),
+        );
+        res = await sendGroqRequest({
+          apiKey,
+          model,
+          systemPrompt,
+          userPrompt: params.prompt,
+          isBatch: params.isBatch,
+          useJsonFormat: false,
+        });
+      }
+
       if (!res.ok) {
-        if (res.status === 429) continue;
-        console.warn(`[groq] HTTP ${res.status} for ${model}`);
+        const errBody = await res.text();
+        const errMsg = extractGroqErrorMessage(errBody, res.status);
+        lastError = errMsg;
+        lastStatus = res.status;
+        console.warn(`[groq] HTTP ${res.status} for ${model}: ${errMsg}`);
+
+        if (res.status === 401 || res.status === 403) {
+          return { attempted: true, parsed: null, error: errMsg, status: res.status };
+        }
         continue;
       }
 
@@ -220,17 +323,24 @@ async function tryGroqClassification(params: {
       };
       const content = data.choices?.[0]?.message?.content;
       if (content) {
-        return parseJsonSafely(content);
+        return {
+          attempted: true,
+          parsed: parseJsonSafely(content),
+          error: null,
+          status: 200,
+        };
       }
+      lastError = `Empty response from ${model}`;
+      lastStatus = 502;
     } catch (err) {
-      console.warn(
-        `[groq] Request failed for ${model}:`,
-        err instanceof Error ? err.message : String(err),
-      );
+      const errMsg = err instanceof Error ? err.message : String(err);
+      lastError = errMsg;
+      lastStatus = errMsg.toLowerCase().includes('timeout') || errMsg.toLowerCase().includes('aborted') ? 504 : 500;
+      console.warn(`[groq] Request failed for ${model}: ${errMsg}`);
     }
   }
 
-  return null;
+  return { attempted: true, parsed: null, error: lastError, status: lastStatus };
 }
 
 async function tryCloudflareAiClassification(params: {
@@ -267,6 +377,15 @@ async function tryCloudflareAiClassification(params: {
   }
 }
 
+class GroqFallbackError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'GroqFallbackError';
+    this.status = status;
+  }
+}
+
 async function executeLightweightResearch(params: {
   prompt: string;
   schema: Record<string, unknown>;
@@ -293,22 +412,29 @@ async function executeLightweightResearch(params: {
       return parseJsonSafely(response.text);
     } catch (err) {
       lastError = err;
-      if (!isQuotaOrRateError(err)) {
-        const msg = err instanceof Error ? err.message : '';
-        if (!msg.includes('NOT_FOUND') && !msg.includes('404')) {
-          throw err;
-        }
+      const msg = err instanceof Error ? err.message : '';
+      const canFallback =
+        isQuotaOrRateError(err) ||
+        msg.includes('PERMISSION_DENIED') ||
+        msg.includes('403') ||
+        msg.includes('NOT_FOUND') ||
+        msg.includes('404') ||
+        msg.includes('503') ||
+        msg.includes('UNAVAILABLE') ||
+        msg.includes('DEADLINE_EXCEEDED');
+      if (!canFallback) {
+        throw err;
       }
     }
   }
 
-  const groqParsed = await tryGroqClassification({
+  const groqOutcome = await tryGroqClassification({
     prompt: params.prompt,
     isBatch: params.isBatch,
     groqApiKey: params.options?.groqApiKey,
   });
-  if (groqParsed) {
-    return groqParsed;
+  if (groqOutcome.parsed) {
+    return groqOutcome.parsed;
   }
 
   const cfParsed = await tryCloudflareAiClassification({
@@ -318,6 +444,26 @@ async function executeLightweightResearch(params: {
   });
   if (cfParsed) {
     return cfParsed;
+  }
+
+  if (groqOutcome.attempted && groqOutcome.error) {
+    const status = groqOutcome.status || 502;
+    if (status === 401 || status === 403) {
+      throw new GroqFallbackError(
+        `GROQ_API_KEY was rejected by Groq (HTTP ${status}: ${groqOutcome.error}). Please verify your key in Settings > Secrets.`,
+        status,
+      );
+    }
+    if (status === 429) {
+      throw new GroqFallbackError(
+        `Groq backup also hit a rate limit (${groqOutcome.error}). Wait briefly and retry.`,
+        429,
+      );
+    }
+    throw new GroqFallbackError(
+      `Groq backup failed (${groqOutcome.error}). Wait briefly and retry.`,
+      status,
+    );
   }
 
   if (lastError) {
@@ -346,34 +492,53 @@ export function formatResearchError(err: unknown, contextLabel: string): {
   status: number;
   error: string;
 } {
+  if (err instanceof GroqFallbackError) {
+    console.warn(`[research] Groq fallback error for ${contextLabel}: ${err.message}`);
+    return { status: err.status, error: err.message };
+  }
+
   const rawMessage = err instanceof Error ? err.message : 'Failed to classify company.';
   const cleanMessage = extractCleanErrorMessage(err);
-  console.error(`[research] Error for ${contextLabel}:`, rawMessage);
 
   if (rawMessage.includes('GEMINI_API_KEY')) {
+    console.warn(`[research] Missing API key for ${contextLabel}`);
     return {
       status: 500,
       error: 'Server Gemini API key is not configured. Please check your GEMINI_API_KEY environment variable.',
     };
   }
   if (rawMessage.includes('PERMISSION_DENIED') || rawMessage.includes('403')) {
+    console.warn(`[research] Permission denied for ${contextLabel}`);
     return {
       status: 403,
       error: 'API key permission denied. Please verify your GEMINI_API_KEY configuration.',
     };
   }
   if (rawMessage.includes('API_KEY_INVALID')) {
+    console.warn(`[research] Invalid API key for ${contextLabel}`);
     return {
       status: 400,
       error: 'Invalid Gemini API key. Please check your GEMINI_API_KEY configuration.',
     };
   }
-  if (rawMessage.includes('RESOURCE_EXHAUSTED') || rawMessage.includes('429')) {
+  if (isQuotaOrRateError(err)) {
+    const retryWindow = extractRetryWindow(cleanMessage);
+    console.warn(
+      `[research] Quota/rate limit for ${contextLabel}${retryWindow ? ` (resets in ~${retryWindow})` : ''}`,
+    );
+    if (isDailyOrHardQuotaError(err)) {
+      return {
+        status: 429,
+        error: `Daily free Gemini quota reached (500 requests/day on ${LITE_MODEL}${retryWindow ? `; resets in ~${retryWindow}` : ''}). Add a billing-enabled GEMINI_API_KEY or a free GROQ_API_KEY backup in Settings > Secrets, or wait for the daily reset.`,
+      };
+    }
     return {
       status: 429,
-      error: `Gemini API quota exceeded. Check your API plan or retry shortly. (${cleanMessage})`,
+      error: `Gemini rate limit reached${retryWindow ? ` (retry in ~${retryWindow})` : ''}. Wait briefly and retry, or add a free GROQ_API_KEY backup in Settings > Secrets.`,
     };
   }
+
+  console.error(`[research] Error for ${contextLabel}:`, cleanMessage);
   return { status: 500, error: cleanMessage };
 }
 
@@ -458,8 +623,11 @@ export async function handleBatchCompaniesRequest(
       options,
     });
 
-    const rawResults = Array.isArray(parsed.results)
-      ? (parsed.results as Array<Record<string, unknown>>)
+    const candidateArray = Array.isArray(parsed.results)
+      ? parsed.results
+      : Object.values(parsed).find((v) => Array.isArray(v));
+    const rawResults = Array.isArray(candidateArray)
+      ? (candidateArray as Array<Record<string, unknown>>)
       : [];
 
     const byIndex = new Map<number, Record<string, unknown>>();

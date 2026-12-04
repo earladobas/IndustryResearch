@@ -482,13 +482,20 @@ export function ResultsGrid({
                       }
 
                       if (item.status === 'error') {
+                        const isQuotaErr = Boolean(
+                          item.error &&
+                            (item.error.toLowerCase().includes('quota') ||
+                              item.error.toLowerCase().includes('rate limit')),
+                        );
                         return (
                           <div
                             key={item.id}
                             className="h-11 flex items-center px-3.5 text-xs text-red-600 bg-red-50/25 select-none"
                             title={item.error}
                           >
-                            <span className="truncate">{item.error || 'Failed'}</span>
+                            <span className="truncate">
+                              {isQuotaErr ? 'Quota limit reached' : item.error || 'Failed'}
+                            </span>
                           </div>
                         );
                       }
