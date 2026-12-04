@@ -1,0 +1,6 @@
+{
+  "name": "SectorScope",
+  "description": "High-accuracy company industry research and NAICS, GICS, and SIC taxonomy classification workbench.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
