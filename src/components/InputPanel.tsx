@@ -243,7 +243,7 @@ export function InputPanel({
                 </span>
               </button>
               <p className="mt-2 text-center text-[11px] text-slate-500">
-                Runs Fast Batch. Low/Medium rows can be reclassified with web search.
+                Runs Fast Batch. Click a row&apos;s refresh icon for a focused single-company retry.
               </p>
             </>
           ) : (

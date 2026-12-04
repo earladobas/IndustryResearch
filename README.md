@@ -1,4 +1,4 @@
-# SectorScope — Deployment Guide
+# Earl's Industry Finder — Deployment Guide
 
 This project is pre-configured for **Cloudflare Workers (Auto Deploy)** (`wrangler.jsonc` + `worker/index.ts`) and **Netlify** (`netlify.toml` + `netlify/functions/`).
 

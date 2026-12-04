@@ -29,7 +29,7 @@ export function TopBar({
           onClick={() => onSelectView('workbench')}
           className="font-display text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 rounded-sm"
         >
-          SectorScope
+          Earl&apos;s Industry Finder
         </button>
 
         <nav

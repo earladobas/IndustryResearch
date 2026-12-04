@@ -15,7 +15,6 @@ import { exportResultsToCsv, parseCompanyInputText } from './utils/csv';
 
 const HISTORY_STORAGE_KEY = 'sectorscope_batch_history_v1';
 const FAST_BATCH_CHUNK_SIZE = 8;
-const GROUNDED_BATCH_CHUNK_SIZE = 4;
 
 async function safeParseJson(res: Response): Promise<Record<string, unknown> | null> {
   const text = await res.text();
@@ -241,12 +240,7 @@ export default function App() {
       .map((item, idx) => (targetIds.has(item.id) ? idx : -1))
       .filter((idx) => idx !== -1);
 
-    const chunkSize =
-      queueIndices.length === 1
-        ? 1
-        : runMode === 'fast'
-          ? FAST_BATCH_CHUNK_SIZE
-          : GROUNDED_BATCH_CHUNK_SIZE;
+    const chunkSize = queueIndices.length === 1 ? 1 : FAST_BATCH_CHUNK_SIZE;
 
     for (let offset = 0; offset < queueIndices.length; offset += chunkSize) {
       if (isStoppingRef.current || controller.signal.aborted) break;
@@ -336,11 +330,7 @@ export default function App() {
 
   const handleRetryRow = (id: string) => {
     if (isRunning) return;
-    const target = items.find((i) => i.id === id);
-    const shouldUseWebSearch =
-      target?.status === 'completed' &&
-      (target.result?.confidence === 'Low' || target.result?.confidence === 'Medium');
-    void runQueue(items, new Set([id]), shouldUseWebSearch ? 'grounded' : 'fast', false);
+    void runQueue(items, new Set([id]), 'fast', false);
   };
 
   const handleRetryAllFailed = () => {
@@ -348,21 +338,6 @@ export default function App() {
     const failedIds = new Set(items.filter((i) => i.status === 'error').map((i) => i.id));
     if (failedIds.size === 0) return;
     void runQueue(items, failedIds, 'fast', false);
-  };
-
-  const handleReclassifyReview = () => {
-    if (isRunning) return;
-    const reviewIds = new Set(
-      items
-        .filter(
-          (i) =>
-            i.status === 'completed' &&
-            (i.result?.confidence === 'Low' || i.result?.confidence === 'Medium'),
-        )
-        .map((i) => i.id),
-    );
-    if (reviewIds.size === 0) return;
-    void runQueue(items, reviewIds, 'grounded', false);
   };
 
   const handleUpdateIndustry = (id: string, newIndustry: string) => {
@@ -457,7 +432,6 @@ export default function App() {
                 isRunning={isRunning}
                 onRetryRow={handleRetryRow}
                 onRetryAllFailed={handleRetryAllFailed}
-                onReclassifyReview={handleReclassifyReview}
                 onUpdateIndustry={handleUpdateIndustry}
                 onClearResults={handleClearResults}
                 onLoadSample={handleLoadSample}

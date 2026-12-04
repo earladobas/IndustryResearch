@@ -21,7 +21,6 @@ interface ResultsGridProps {
   isRunning: boolean;
   onRetryRow: (id: string) => void;
   onRetryAllFailed: () => void;
-  onReclassifyReview: () => void;
   onUpdateIndustry: (id: string, newIndustry: string) => void;
   onClearResults: () => void;
   onLoadSample: () => void;
@@ -57,7 +56,6 @@ export function ResultsGrid({
   isRunning,
   onRetryRow,
   onRetryAllFailed,
-  onReclassifyReview,
   onUpdateIndustry,
   onClearResults,
   onLoadSample,
@@ -235,18 +233,6 @@ export function ResultsGrid({
             </div>
 
             <div className="flex items-center gap-2 shrink-0">
-              {stats.review > 0 && !isRunning && (
-                <button
-                  type="button"
-                  onClick={onReclassifyReview}
-                  title="Run in-depth web search on Low and Medium confidence rows"
-                  className="inline-flex items-center gap-1.5 rounded-md border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-medium text-amber-800 hover:bg-amber-100 whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  <Search className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>Web-Search Review ({stats.review})</span>
-                </button>
-              )}
-
               {stats.errors > 0 && !isRunning && (
                 <button
                   type="button"
@@ -408,23 +394,11 @@ export function ResultsGrid({
                                 </button>
                                 <button
                                   type="button"
-                                  title={
-                                    r.confidence === 'Low' || r.confidence === 'Medium'
-                                      ? 'Reclassify with in-depth web search'
-                                      : 'Re-classify row'
-                                  }
-                                  aria-label={
-                                    r.confidence === 'Low' || r.confidence === 'Medium'
-                                      ? `Reclassify ${r.officialName} with in-depth web search`
-                                      : `Re-classify ${r.officialName}`
-                                  }
+                                  title="Re-classify single company"
+                                  aria-label={`Re-classify ${r.officialName}`}
                                   disabled={isRunning}
                                   onClick={() => onRetryRow(item.id)}
-                                  className={`rounded p-1 disabled:opacity-40 cursor-pointer ${
-                                    r.confidence === 'Low' || r.confidence === 'Medium'
-                                      ? 'text-amber-600 hover:bg-amber-50 hover:text-amber-700'
-                                      : 'text-slate-400 hover:bg-slate-100 hover:text-slate-700'
-                                  }`}
+                                  className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 disabled:opacity-40 cursor-pointer"
                                 >
                                   <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
                                 </button>

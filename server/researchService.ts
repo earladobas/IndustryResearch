@@ -78,10 +78,9 @@ Classify each company's primary revenue-generating industry using ONLY the exact
 
 Rules:
 1. Classify based on the company's actual core business (distinguish software/platform providers from the customer vertical they serve).
-2. When Google Search grounding is enabled, perform thorough web verification across the company's official website, business registries, and corporate profiles to resolve its exact primary industry.
-3. "primaryIndustry" MUST be an exact character-for-character match from the Allowed Industries list below. Never invent or alter category names.
-4. Keep "notes" to one short sentence (under 15 words).
-5. Set "confidence" to "High" for clear matches, "Medium" for diversified/broad fallback matches, or "Low" if ambiguous or unknown.
+2. "primaryIndustry" MUST be an exact character-for-character match from the Allowed Industries list below. Never invent or alter category names.
+3. Keep "notes" to one short sentence (under 15 words).
+4. Set "confidence" to "High" for clear matches, "Medium" for diversified/broad fallback matches, or "Low" if ambiguous or unknown.
 
 Allowed Industries:
 ${ALLOWED_INDUSTRIES_PROMPT_LIST}`;
@@ -122,16 +121,6 @@ function isQuotaOrRateError(err: unknown): boolean {
   return msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED');
 }
 
-function isSchemaToolConflictError(err: unknown): boolean {
-  const msg = err instanceof Error ? err.message : String(err);
-  return (
-    msg.includes('400') ||
-    msg.includes('INVALID_ARGUMENT') ||
-    msg.includes('controlled generation') ||
-    msg.includes('JSON')
-  );
-}
-
 async function withTransientRetry<T>(fn: () => Promise<T>, maxRetries = 1): Promise<T> {
   let lastError: unknown;
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
@@ -153,56 +142,27 @@ async function withTransientRetry<T>(fn: () => Promise<T>, maxRetries = 1): Prom
   throw lastError;
 }
 
-interface ExecutionTier {
-  model: string;
-  useSearch: boolean;
-}
-
-function getExecutionTiers(mode: ResearchMode): ExecutionTier[] {
-  if (mode === 'grounded') {
-    return [
-      { model: HYDROGEN_MODEL, useSearch: true },
-      { model: LITE_MODEL, useSearch: true },
-      { model: LITE_MODEL, useSearch: false },
-      { model: HYDROGEN_MODEL, useSearch: false },
-    ];
-  }
-  return [
-    { model: LITE_MODEL, useSearch: false },
-    { model: HYDROGEN_MODEL, useSearch: false },
-  ];
-}
+const FREE_EXECUTION_MODELS = [LITE_MODEL, HYDROGEN_MODEL] as const;
 
 async function executeLightweightResearch(params: {
   prompt: string;
   schema: Record<string, unknown>;
-  mode: ResearchMode;
   apiKey?: string;
-}): Promise<{
-  parsed: Record<string, unknown>;
-  usedSearch: boolean;
-}> {
+}): Promise<Record<string, unknown>> {
   const ai = getAiClient(params.apiKey);
-  const tiers = getExecutionTiers(params.mode);
   let lastError: unknown;
 
-  for (const tier of tiers) {
+  for (const model of FREE_EXECUTION_MODELS) {
     const thinkingConfig =
-      tier.model === HYDROGEN_MODEL
-        ? {
-            thinkingLevel:
-              params.mode === 'grounded' ? ThinkingLevel.MEDIUM : ThinkingLevel.LOW,
-          }
-        : undefined;
+      model === HYDROGEN_MODEL ? { thinkingLevel: ThinkingLevel.LOW } : undefined;
 
     try {
       const response = await withTransientRetry(() =>
         ai.models.generateContent({
-          model: tier.model,
+          model,
           contents: params.prompt,
           config: {
             systemInstruction: SYSTEM_INSTRUCTION,
-            ...(tier.useSearch ? { tools: [{ googleSearch: {} }] } : {}),
             responseMimeType: 'application/json',
             responseSchema: params.schema,
             ...(thinkingConfig ? { thinkingConfig } : {}),
@@ -210,47 +170,12 @@ async function executeLightweightResearch(params: {
         }),
       );
 
-      const parsed = parseJsonSafely(response.text);
-      return { parsed, usedSearch: tier.useSearch };
+      return parseJsonSafely(response.text);
     } catch (err) {
       lastError = err;
-
-      if (tier.useSearch && isSchemaToolConflictError(err)) {
-        try {
-          const grounded = await withTransientRetry(() =>
-            ai.models.generateContent({
-              model: tier.model,
-              contents: params.prompt,
-              config: {
-                systemInstruction: SYSTEM_INSTRUCTION,
-                tools: [{ googleSearch: {} }],
-                ...(thinkingConfig ? { thinkingConfig } : {}),
-              },
-            }),
-          );
-          const structured = await withTransientRetry(() =>
-            ai.models.generateContent({
-              model: LITE_MODEL,
-              contents: `Extract the JSON result from this classification:\n\n${grounded.text ?? ''}`,
-              config: {
-                responseMimeType: 'application/json',
-                responseSchema: params.schema,
-              },
-            }),
-          );
-          const parsed = parseJsonSafely(structured.text);
-          return { parsed, usedSearch: true };
-        } catch (twoStepErr) {
-          lastError = twoStepErr;
-          if (isQuotaOrRateError(twoStepErr)) continue;
-          throw twoStepErr;
-        }
-      }
-
       if (isQuotaOrRateError(err)) {
         continue;
       }
-
       throw err;
     }
   }
@@ -258,22 +183,11 @@ async function executeLightweightResearch(params: {
   throw lastError;
 }
 
-function normalizeRecord(
-  raw: Record<string, unknown>,
-  inputCompany: string,
-  mode: ResearchMode,
-  usedSearch: boolean,
-) {
+function normalizeRecord(raw: Record<string, unknown>, inputCompany: string) {
   const validConfidence = new Set(['High', 'Medium', 'Low']);
   const confidenceRaw = String(raw.confidence ?? 'Medium');
-  let confidence = validConfidence.has(confidenceRaw) ? confidenceRaw : 'Medium';
-  let notes = String(raw.notes || '').trim();
-
-  if (mode === 'grounded' && !usedSearch) {
-    if (confidence === 'High') confidence = 'Medium';
-    const note = 'Classified without web search due to search quota limits.';
-    notes = notes ? `${notes} (${note})` : note;
-  }
+  const confidence = validConfidence.has(confidenceRaw) ? confidenceRaw : 'Medium';
+  const notes = String(raw.notes || '').trim();
 
   return {
     inputQuery: inputCompany,
@@ -330,7 +244,6 @@ export async function handleSingleCompanyRequest(
 ): Promise<{ status: number; payload: Record<string, unknown> }> {
   const company = typeof body?.company === 'string' ? body.company.trim() : '';
   const hint = typeof body?.hint === 'string' ? body.hint.trim() : '';
-  const mode: ResearchMode = body?.mode === 'grounded' ? 'grounded' : 'fast';
 
   if (!company) {
     return { status: 400, payload: { error: 'Company name is required.' } };
@@ -339,22 +252,18 @@ export async function handleSingleCompanyRequest(
     return { status: 400, payload: { error: 'Company name must be under 200 characters.' } };
   }
 
-  const prompt =
-    mode === 'grounded'
-      ? `Perform in-depth Google Search verification of official website, business descriptions, and core revenue operations to classify: ${company}${hint ? ` (Hint: ${hint})` : ''}`
-      : `Classify: ${company}${hint ? ` (Hint: ${hint})` : ''}`;
+  const prompt = `Classify: ${company}${hint ? ` (Hint: ${hint})` : ''}`;
 
   try {
-    const { parsed, usedSearch } = await executeLightweightResearch({
+    const parsed = await executeLightweightResearch({
       prompt,
       schema: classificationSchema,
-      mode,
       apiKey: options?.apiKey,
     });
 
     return {
       status: 200,
-      payload: normalizeRecord(parsed, company, mode, usedSearch),
+      payload: normalizeRecord(parsed, company),
     };
   } catch (err) {
     const formatted = formatResearchError(err, `"${company}"`);
@@ -370,7 +279,6 @@ export async function handleBatchCompaniesRequest(
   options?: { apiKey?: string },
 ): Promise<{ status: number; payload: Record<string, unknown> }> {
   const rawList = Array.isArray(body?.companies) ? body.companies : [];
-  const mode: ResearchMode = body?.mode === 'grounded' ? 'grounded' : 'fast';
 
   if (rawList.length === 0 || rawList.length > 25) {
     return {
@@ -396,16 +304,12 @@ export async function handleBatchCompaniesRequest(
     .map((i) => (i.hint ? `[${i.itemIndex}] ${i.company} (${i.hint})` : `[${i.itemIndex}] ${i.company}`))
     .join('\n');
 
-  const prompt =
-    mode === 'grounded'
-      ? `Perform in-depth Google Search verification for each of these ${items.length} companies and return one item per itemIndex:\n${listText}`
-      : `Classify each of these ${items.length} companies. Return one item per itemIndex:\n${listText}`;
+  const prompt = `Classify each of these ${items.length} companies. Return one item per itemIndex:\n${listText}`;
 
   try {
-    const { parsed, usedSearch } = await executeLightweightResearch({
+    const parsed = await executeLightweightResearch({
       prompt,
       schema: batchClassificationSchema,
-      mode,
       apiKey: options?.apiKey,
     });
 
@@ -431,7 +335,7 @@ export async function handleBatchCompaniesRequest(
       return {
         itemIndex: item.itemIndex,
         error: null,
-        classification: normalizeRecord(raw, item.company, mode, usedSearch),
+        classification: normalizeRecord(raw, item.company),
       };
     });
 

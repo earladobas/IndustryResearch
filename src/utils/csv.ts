@@ -197,7 +197,7 @@ function escapeCsvCell(value: string): string {
 
 export function exportResultsToCsv(
   items: CompanyQueueItem[],
-  filenamePrefix = 'sectorscope-industries',
+  filenamePrefix = 'earls-industry-finder',
 ): void {
   const headers = [
     'Input Company',

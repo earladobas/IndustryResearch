@@ -49,7 +49,7 @@ async function startServer() {
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`SectorScope server running on http://0.0.0.0:${PORT}`);
+    console.log(`Earl's Industry Finder server running on http://0.0.0.0:${PORT}`);
   });
 }
 
