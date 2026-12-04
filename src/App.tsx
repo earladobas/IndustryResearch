@@ -15,8 +15,42 @@ import { exportResultsToCsv, parseCompanyInputText } from './utils/csv';
 
 const HISTORY_STORAGE_KEY = 'sectorscope_batch_history_v1';
 const RESULT_CACHE_STORAGE_KEY = 'earls_industry_cache_v1';
-const FAST_BATCH_CHUNK_SIZE = 20;
+const REQUEST_COUNTER_STORAGE_KEY = 'earls_request_counter_v1';
+const FAST_BATCH_CHUNK_SIZE = 8;
 const MAX_CACHED_COMPANIES = 2000;
+
+function getTodayDateKey(): string {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+function loadRequestsToday(): number {
+  try {
+    const raw = localStorage.getItem(REQUEST_COUNTER_STORAGE_KEY);
+    if (!raw) return 0;
+    const parsed = JSON.parse(raw) as { date?: unknown; count?: unknown };
+    if (parsed?.date === getTodayDateKey() && typeof parsed.count === 'number' && parsed.count >= 0) {
+      return parsed.count;
+    }
+    return 0;
+  } catch {
+    return 0;
+  }
+}
+
+function saveRequestsToday(count: number): void {
+  try {
+    localStorage.setItem(
+      REQUEST_COUNTER_STORAGE_KEY,
+      JSON.stringify({ date: getTodayDateKey(), count }),
+    );
+  } catch {
+    // Ignore storage quota errors
+  }
+}
 
 function makeCacheKey(company: string, hint: string): string {
   return `${company.trim().toLowerCase()}::${hint.trim().toLowerCase()}`;
@@ -75,9 +109,24 @@ export default function App() {
   const [isRunning, setIsRunning] = useState(false);
   const [batchError, setBatchError] = useState<string | null>(null);
   const [history, setHistory] = useState<BatchHistoryEntry[]>(() => loadHistory());
+  const [requestsToday, setRequestsToday] = useState<number>(() => loadRequestsToday());
 
   const abortControllerRef = useRef<AbortController | null>(null);
   const isStoppingRef = useRef(false);
+
+  const incrementRequestCounter = useCallback(() => {
+    setRequestsToday((prev) => {
+      const base = loadRequestsToday();
+      const next = Math.max(prev, base) + 1;
+      saveRequestsToday(next);
+      return next;
+    });
+  }, []);
+
+  const handleResetRequests = useCallback(() => {
+    saveRequestsToday(0);
+    setRequestsToday(0);
+  }, []);
 
   useEffect(() => {
     try {
@@ -122,6 +171,7 @@ export default function App() {
     signal: AbortSignal,
   ): Promise<CompanyQueueItem> => {
     try {
+      incrementRequestCounter();
       const res = await fetch('/api/research-company', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -173,6 +223,7 @@ export default function App() {
     fatalError: string | null;
   }> => {
     try {
+      incrementRequestCounter();
       const res = await fetch('/api/research-batch', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -409,6 +460,17 @@ export default function App() {
     void runQueue(items, failedIds, 'fast', false);
   };
 
+  const handleReclassifyByConfidence = (level: 'Low' | 'Medium') => {
+    if (isRunning) return;
+    const targetIds = new Set(
+      items
+        .filter((i) => i.status === 'completed' && i.result?.confidence === level)
+        .map((i) => i.id),
+    );
+    if (targetIds.size === 0) return;
+    void runQueue(items, targetIds, 'fast', false);
+  };
+
   const handleUpdateIndustry = (id: string, newIndustry: string) => {
     setItems((prev) =>
       prev.map((it) => {
@@ -449,6 +511,8 @@ export default function App() {
         activeView={activeView}
         onSelectView={setActiveView}
         completedCount={completedCount}
+        requestsToday={requestsToday}
+        onResetRequests={handleResetRequests}
         onExportCsv={() => exportResultsToCsv(items)}
       />
 
@@ -499,6 +563,7 @@ export default function App() {
                 isRunning={isRunning}
                 onRetryRow={handleRetryRow}
                 onRetryAllFailed={handleRetryAllFailed}
+                onReclassifyByConfidence={handleReclassifyByConfidence}
                 onUpdateIndustry={handleUpdateIndustry}
                 onClearResults={handleClearResults}
                 onLoadSample={handleLoadSample}

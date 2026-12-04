@@ -232,17 +232,22 @@ async function sendGroqRequest(params: {
   isBatch: boolean;
   useJsonFormat: boolean;
 }): Promise<Response> {
+  const isReasoningModel = params.model.startsWith('openai/gpt-oss-');
   const payload: Record<string, unknown> = {
     model: params.model,
     temperature: 0.1,
-    max_tokens: params.isBatch ? 2000 : 350,
+    max_tokens: params.isBatch ? (isReasoningModel ? 2400 : 2000) : 400,
     messages: [
       { role: 'system', content: params.systemPrompt },
       { role: 'user', content: params.userPrompt },
     ],
   };
 
-  if (params.useJsonFormat) {
+  if (isReasoningModel) {
+    payload.reasoning_effort = 'low';
+  }
+
+  if (params.useJsonFormat && !isReasoningModel) {
     payload.response_format = { type: 'json_object' };
   }
 
@@ -277,6 +282,7 @@ async function tryGroqClassification(params: {
   let lastStatus: number | null = null;
 
   for (const model of GROQ_MODELS) {
+    const tryJsonMode = !model.startsWith('openai/gpt-oss-');
     try {
       let res = await sendGroqRequest({
         apiKey,
@@ -284,17 +290,13 @@ async function tryGroqClassification(params: {
         systemPrompt,
         userPrompt: params.prompt,
         isBatch: params.isBatch,
-        useJsonFormat: true,
+        useJsonFormat: tryJsonMode,
       });
 
       // Groq's strict json_object mode can reject valid prompts with 400 json_validate_failed;
-      // retry once without response_format since parseJsonSafely handles extraction.
-      if (res.status === 400) {
-        const firstErrText = await res.text();
-        console.warn(
-          `[groq] HTTP 400 for ${model} (json_object), retrying plain text JSON:`,
-          extractGroqErrorMessage(firstErrText, 400),
-        );
+      // silently retry once without response_format since parseJsonSafely handles extraction.
+      if (res.status === 400 && tryJsonMode) {
+        await res.text();
         res = await sendGroqRequest({
           apiKey,
           model,
@@ -310,7 +312,6 @@ async function tryGroqClassification(params: {
         const errMsg = extractGroqErrorMessage(errBody, res.status);
         lastError = errMsg;
         lastStatus = res.status;
-        console.warn(`[groq] HTTP ${res.status} for ${model}: ${errMsg}`);
 
         if (res.status === 401 || res.status === 403) {
           return { attempted: true, parsed: null, error: errMsg, status: res.status };
@@ -335,8 +336,10 @@ async function tryGroqClassification(params: {
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : String(err);
       lastError = errMsg;
-      lastStatus = errMsg.toLowerCase().includes('timeout') || errMsg.toLowerCase().includes('aborted') ? 504 : 500;
-      console.warn(`[groq] Request failed for ${model}: ${errMsg}`);
+      lastStatus =
+        errMsg.toLowerCase().includes('timeout') || errMsg.toLowerCase().includes('aborted')
+          ? 504
+          : 500;
     }
   }
 

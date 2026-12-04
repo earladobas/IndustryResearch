@@ -6,6 +6,8 @@ interface TopBarProps {
   activeView: WorkspaceView;
   onSelectView: (view: WorkspaceView) => void;
   completedCount: number;
+  requestsToday: number;
+  onResetRequests: () => void;
   onExportCsv: () => void;
 }
 
@@ -19,11 +21,13 @@ export function TopBar({
   activeView,
   onSelectView,
   completedCount,
+  requestsToday,
+  onResetRequests,
   onExportCsv,
 }: TopBarProps) {
   return (
     <header className="sticky top-0 z-30 border-b border-slate-200 bg-white">
-      <div className="mx-auto flex h-14 max-w-[1440px] items-center justify-between gap-8 px-4 sm:px-6">
+      <div className="mx-auto flex h-14 max-w-[1440px] items-center justify-between gap-4 sm:gap-8 px-4 sm:px-6">
         <button
           type="button"
           onClick={() => onSelectView('workbench')}
@@ -61,7 +65,28 @@ export function TopBar({
           })}
         </nav>
 
-        <div className="flex items-center shrink-0">
+        <div className="flex items-center gap-2.5 shrink-0">
+          <div
+            className="flex items-center gap-1.5 rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-600 whitespace-nowrap"
+            title="Live API requests used today (cached companies cost 0 requests)"
+          >
+            <span className="hidden sm:inline">Requests Today:</span>
+            <span className="sm:hidden">Req:</span>
+            <span className="font-mono font-semibold tabular-nums text-slate-900">
+              {requestsToday}
+            </span>
+            {requestsToday > 0 && (
+              <button
+                type="button"
+                onClick={onResetRequests}
+                title="Reset request counter"
+                className="ml-1 text-[11px] font-medium text-slate-400 hover:text-slate-700 cursor-pointer"
+              >
+                Reset
+              </button>
+            )}
+          </div>
+
           <button
             type="button"
             onClick={onExportCsv}

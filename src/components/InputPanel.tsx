@@ -243,7 +243,7 @@ export function InputPanel({
                 </span>
               </button>
               <p className="mt-2 text-center text-[11px] text-slate-500">
-                Batches up to 20 companies per request and reuses cached results locally.
+                Batches up to 8 companies per request and reuses cached results locally.
               </p>
             </>
           ) : (

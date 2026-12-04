@@ -5,6 +5,7 @@ import {
   Check,
   CheckCircle2,
   Copy,
+  ExternalLink,
   Loader2,
   Pencil,
   RefreshCw,
@@ -21,6 +22,7 @@ interface ResultsGridProps {
   isRunning: boolean;
   onRetryRow: (id: string) => void;
   onRetryAllFailed: () => void;
+  onReclassifyByConfidence: (level: 'Low' | 'Medium') => void;
   onUpdateIndustry: (id: string, newIndustry: string) => void;
   onClearResults: () => void;
   onLoadSample: () => void;
@@ -56,6 +58,7 @@ export function ResultsGrid({
   isRunning,
   onRetryRow,
   onRetryAllFailed,
+  onReclassifyByConfidence,
   onUpdateIndustry,
   onClearResults,
   onLoadSample,
@@ -65,23 +68,26 @@ export function ResultsGrid({
   const [editingId, setEditingId] = useState<string | null>(null);
   const [copiedCount, setCopiedCount] = useState<number | null>(null);
   const [copiedCompanyId, setCopiedCompanyId] = useState<string | null>(null);
+  const [copiedPromptId, setCopiedPromptId] = useState<string | null>(null);
 
   const stats = useMemo(() => {
     let completed = 0;
     let high = 0;
-    let review = 0;
+    let medium = 0;
+    let low = 0;
     let errors = 0;
 
     for (const item of items) {
       if (item.status === 'completed' && item.result) {
         completed++;
         if (item.result.confidence === 'High') high++;
-        else review++;
+        else if (item.result.confidence === 'Medium') medium++;
+        else low++;
       } else if (item.status === 'error') {
         errors++;
       }
     }
-    return { total: items.length, completed, high, review, errors };
+    return { total: items.length, completed, high, medium, low, review: medium + low, errors };
   }, [items]);
 
   const filteredItems = useMemo(() => {
@@ -118,6 +124,19 @@ export function ResultsGrid({
       window.setTimeout(() => {
         setCopiedCompanyId((prev) => (prev === id ? null : prev));
       }, 1500);
+    } catch {
+      // Clipboard fallback ignored if blocked
+    }
+  };
+
+  const handleCopyGooglePrompt = async (id: string, companyName: string) => {
+    const prompt = `What industry does this belong ${companyName}, which among these Industry (${ALLOWED_INDUSTRIES.join(', ')})`;
+    try {
+      await navigator.clipboard.writeText(prompt);
+      setCopiedPromptId(id);
+      window.setTimeout(() => {
+        setCopiedPromptId((prev) => (prev === id ? null : prev));
+      }, 1800);
     } catch {
       // Clipboard fallback ignored if blocked
     }
@@ -232,7 +251,7 @@ export function ResultsGrid({
               </div>
             </div>
 
-            <div className="flex items-center gap-2 shrink-0">
+            <div className="flex flex-wrap items-center gap-2">
               {stats.errors > 0 && !isRunning && (
                 <button
                   type="button"
@@ -241,6 +260,28 @@ export function ResultsGrid({
                 >
                   <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
                   <span>Retry Failed ({stats.errors})</span>
+                </button>
+              )}
+
+              {stats.low > 0 && !isRunning && (
+                <button
+                  type="button"
+                  onClick={() => onReclassifyByConfidence('Low')}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-red-200 bg-red-50 px-3 py-1.5 text-xs font-medium text-red-700 hover:bg-red-100 whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Re-classify Low ({stats.low})</span>
+                </button>
+              )}
+
+              {stats.medium > 0 && !isRunning && (
+                <button
+                  type="button"
+                  onClick={() => onReclassifyByConfidence('Medium')}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-amber-200 bg-amber-50 px-3 py-1.5 text-xs font-medium text-amber-800 hover:bg-amber-100 whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Re-classify Medium ({stats.medium})</span>
                 </button>
               )}
 
@@ -291,7 +332,7 @@ export function ResultsGrid({
                     <span className="w-8 shrink-0 font-mono">#</span>
                     <span className="flex-1 min-w-0">Company</span>
                     <span className="w-24 shrink-0">Confidence</span>
-                    <span className="w-16 shrink-0 text-right">Actions</span>
+                    <span className="w-20 shrink-0 text-right">Actions</span>
                   </div>
 
                   <div className="divide-y divide-slate-200">
@@ -378,31 +419,19 @@ export function ResultsGrid({
                             )}
                           </div>
 
-                          <div className="w-16 shrink-0 flex items-center justify-end gap-1">
+                          <div className="w-20 shrink-0 flex items-center justify-end gap-1">
                             {item.status === 'completed' && r && (
-                              <>
-                                <button
-                                  type="button"
-                                  title="Edit industry"
-                                  aria-label={`Edit industry for ${r.officialName}`}
-                                  onClick={() =>
-                                    setEditingId((prev) => (prev === item.id ? null : item.id))
-                                  }
-                                  className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 cursor-pointer"
-                                >
-                                  <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
-                                </button>
-                                <button
-                                  type="button"
-                                  title="Re-classify single company"
-                                  aria-label={`Re-classify ${r.officialName}`}
-                                  disabled={isRunning}
-                                  onClick={() => onRetryRow(item.id)}
-                                  className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 disabled:opacity-40 cursor-pointer"
-                                >
-                                  <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-                                </button>
-                              </>
+                              <button
+                                type="button"
+                                title="Edit industry"
+                                aria-label={`Edit industry for ${r.officialName}`}
+                                onClick={() =>
+                                  setEditingId((prev) => (prev === item.id ? null : item.id))
+                                }
+                                className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 cursor-pointer"
+                              >
+                                <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                              </button>
                             )}
                             {item.status === 'error' && (
                               <button
@@ -414,6 +443,35 @@ export function ResultsGrid({
                                 Retry
                               </button>
                             )}
+                            <a
+                              href={`https://www.google.com/search?q=${encodeURIComponent(
+                                `What industry does ${r?.officialName || item.company} belong to`,
+                              )}`}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              onClick={() =>
+                                void handleCopyGooglePrompt(
+                                  item.id,
+                                  r?.officialName || item.company,
+                                )
+                              }
+                              title={
+                                copiedPromptId === item.id
+                                  ? 'Full 204-industry prompt copied!'
+                                  : `Search Google for ${r?.officialName || item.company} & copy full industry prompt`
+                              }
+                              aria-label={`Search Google for ${r?.officialName || item.company}`}
+                              className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-blue-700 cursor-pointer"
+                            >
+                              {copiedPromptId === item.id ? (
+                                <Check
+                                  className="h-3.5 w-3.5 text-emerald-700"
+                                  aria-hidden="true"
+                                />
+                              ) : (
+                                <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+                              )}
+                            </a>
                           </div>
                         </div>
                       );
