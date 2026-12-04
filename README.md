@@ -12,9 +12,10 @@ This project is pre-configured for **Cloudflare Workers (Auto Deploy)** (`wrangl
    - Cloudflare automatically reads `wrangler.jsonc`, builds the frontend (`npm run build` → `dist/`), and deploys `worker/index.ts` for `/api/*` routes on every push.
    - *(Or deploy directly from your computer's terminal with `npm install && npm run deploy`.)*
 
-2. **Add Your Gemini API Key**:
+2. **Add Your API Key(s)**:
    - In your Cloudflare Worker dashboard, go to **Settings → Variables and Secrets → Add** (or run `npx wrangler secret put GEMINI_API_KEY`).
    - Add a **Secret** named `GEMINI_API_KEY` with your Google AI Studio API key.
+   - *(Optional)* Add `GROQ_API_KEY` (free tier at `console.groq.com`, no credit card required) as an automatic backup if Gemini hits daily quota. On Cloudflare Workers, the built-in Workers AI binding (`10,000 free neurons/day`) is also pre-configured automatically via `wrangler.jsonc`.
 
 ## Deploying to Netlify
 

@@ -1,10 +1,13 @@
 import {
   handleBatchCompaniesRequest,
   handleSingleCompanyRequest,
+  type WorkersAiBinding,
 } from '../server/researchService.ts';
 
 interface WorkerEnv {
   GEMINI_API_KEY?: string;
+  GROQ_API_KEY?: string;
+  AI?: WorkersAiBinding;
   ASSETS: {
     fetch: (request: Request) => Promise<Response>;
   };
@@ -33,6 +36,8 @@ export default {
         const body = (await request.json()) as Record<string, unknown>;
         const { status, payload } = await handleSingleCompanyRequest(body, {
           apiKey: env.GEMINI_API_KEY,
+          groqApiKey: env.GROQ_API_KEY,
+          ai: env.AI,
         });
         return jsonResponse(payload, status);
       } catch {
@@ -48,6 +53,8 @@ export default {
         const body = (await request.json()) as Record<string, unknown>;
         const { status, payload } = await handleBatchCompaniesRequest(body, {
           apiKey: env.GEMINI_API_KEY,
+          groqApiKey: env.GROQ_API_KEY,
+          ai: env.AI,
         });
         return jsonResponse(payload, status);
       } catch {

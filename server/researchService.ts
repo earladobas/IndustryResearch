@@ -1,18 +1,29 @@
-import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import { GoogleGenAI, Type } from '@google/genai';
 import {
   ALLOWED_INDUSTRIES,
   normalizeToAllowedIndustry,
 } from '../src/data/allowedIndustries.ts';
 
 const LITE_MODEL = 'gemini-3.1-flash-lite';
-const HYDROGEN_MODEL = 'gemini-4-hydrogen';
+const GROQ_MODELS = ['llama-3.3-70b-versatile', 'llama-3.1-8b-instant'] as const;
+const CLOUDFLARE_AI_MODEL = '@cf/meta/llama-3.1-8b-instruct';
 
 export type ResearchMode = 'fast' | 'grounded';
 
-function getAiClient(apiKeyOverride?: string): GoogleGenAI {
+export interface WorkersAiBinding {
+  run: (model: string, input: Record<string, unknown>) => Promise<unknown>;
+}
+
+export interface ResearchRuntimeOptions {
+  apiKey?: string;
+  groqApiKey?: string;
+  ai?: WorkersAiBinding;
+}
+
+function getAiClient(apiKeyOverride?: string): GoogleGenAI | null {
   const apiKey = apiKeyOverride?.trim() || process.env.GEMINI_API_KEY?.trim();
   if (!apiKey) {
-    throw new Error('GEMINI_API_KEY is not configured in environment secrets.');
+    return null;
   }
   return new GoogleGenAI({
     apiKey,
@@ -95,7 +106,16 @@ function parseJsonSafely(raw: string | undefined): Record<string, unknown> {
     .replace(/^```\s*/i, '')
     .replace(/\s*```$/i, '')
     .trim();
-  return JSON.parse(cleaned) as Record<string, unknown>;
+  try {
+    return JSON.parse(cleaned) as Record<string, unknown>;
+  } catch {
+    const firstBrace = cleaned.indexOf('{');
+    const lastBrace = cleaned.lastIndexOf('}');
+    if (firstBrace !== -1 && lastBrace > firstBrace) {
+      return JSON.parse(cleaned.slice(firstBrace, lastBrace + 1)) as Record<string, unknown>;
+    }
+    throw new Error('Model returned invalid JSON.');
+  }
 }
 
 function extractCleanErrorMessage(err: unknown): string {
@@ -121,6 +141,16 @@ function isQuotaOrRateError(err: unknown): boolean {
   return msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED');
 }
 
+function isDailyOrHardQuotaError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return (
+    msg.includes('limit: 0') ||
+    msg.includes('per day') ||
+    msg.includes('PerDay') ||
+    msg.includes('free_tier_requests')
+  );
+}
+
 async function withTransientRetry<T>(fn: () => Promise<T>, maxRetries = 1): Promise<T> {
   let lastError: unknown;
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
@@ -129,43 +159,133 @@ async function withTransientRetry<T>(fn: () => Promise<T>, maxRetries = 1): Prom
     } catch (err) {
       lastError = err;
       const msg = err instanceof Error ? err.message : String(err);
-      const isHardQuota = msg.includes('limit: 0') || msg.includes('exceeded your current quota');
-      const isTransient =
+      const isHardQuota = isDailyOrHardQuotaError(err);
+      const isRateOrTransient =
         !isHardQuota &&
-        (msg.includes('503') || msg.includes('UNAVAILABLE') || msg.includes('DEADLINE_EXCEEDED'));
-      if (!isTransient || attempt === maxRetries) {
+        (isQuotaOrRateError(err) ||
+          msg.includes('503') ||
+          msg.includes('UNAVAILABLE') ||
+          msg.includes('DEADLINE_EXCEEDED'));
+      if (!isRateOrTransient || attempt === maxRetries) {
         throw err;
       }
-      await new Promise((resolve) => setTimeout(resolve, 800 * (attempt + 1)));
+      await new Promise((resolve) => setTimeout(resolve, 1500 * (attempt + 1)));
     }
   }
   throw lastError;
 }
 
-const FREE_EXECUTION_MODELS = [LITE_MODEL, HYDROGEN_MODEL] as const;
+async function tryGroqClassification(params: {
+  prompt: string;
+  isBatch: boolean;
+  groqApiKey?: string;
+}): Promise<Record<string, unknown> | null> {
+  const apiKey = params.groqApiKey?.trim() || process.env.GROQ_API_KEY?.trim();
+  if (!apiKey) {
+    return null;
+  }
+
+  const jsonContract = params.isBatch
+    ? 'Return ONLY a JSON object with shape {"results":[{"itemIndex":0,"officialName":"...","primaryIndustry":"...","confidence":"High|Medium|Low","notes":"..."}]}.'
+    : 'Return ONLY a JSON object with shape {"officialName":"...","primaryIndustry":"...","confidence":"High|Medium|Low","notes":"..."}.';
+
+  for (const model of GROQ_MODELS) {
+    try {
+      const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: JSON.stringify({
+          model,
+          temperature: 0.1,
+          response_format: { type: 'json_object' },
+          messages: [
+            { role: 'system', content: `${SYSTEM_INSTRUCTION}\n\n${jsonContract}` },
+            { role: 'user', content: params.prompt },
+          ],
+        }),
+        signal: AbortSignal.timeout(8000),
+      });
+
+      if (!res.ok) {
+        if (res.status === 429) continue;
+        console.warn(`[groq] HTTP ${res.status} for ${model}`);
+        continue;
+      }
+
+      const data = (await res.json()) as {
+        choices?: Array<{ message?: { content?: string } }>;
+      };
+      const content = data.choices?.[0]?.message?.content;
+      if (content) {
+        return parseJsonSafely(content);
+      }
+    } catch (err) {
+      console.warn(
+        `[groq] Request failed for ${model}:`,
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+  }
+
+  return null;
+}
+
+async function tryCloudflareAiClassification(params: {
+  prompt: string;
+  isBatch: boolean;
+  ai?: WorkersAiBinding;
+}): Promise<Record<string, unknown> | null> {
+  if (!params.ai) {
+    return null;
+  }
+
+  const jsonContract = params.isBatch
+    ? 'Return ONLY valid JSON with shape {"results":[{"itemIndex":0,"officialName":"...","primaryIndustry":"...","confidence":"High|Medium|Low","notes":"..."}]}. Do not include markdown or extra text.'
+    : 'Return ONLY valid JSON with shape {"officialName":"...","primaryIndustry":"...","confidence":"High|Medium|Low","notes":"..."}. Do not include markdown or extra text.';
+
+  try {
+    const result = (await params.ai.run(CLOUDFLARE_AI_MODEL, {
+      messages: [
+        { role: 'system', content: `${SYSTEM_INSTRUCTION}\n\n${jsonContract}` },
+        { role: 'user', content: params.prompt },
+      ],
+      temperature: 0.1,
+      max_tokens: params.isBatch ? 2200 : 350,
+    })) as { response?: string } | string;
+
+    const text = typeof result === 'string' ? result : result?.response;
+    return parseJsonSafely(text);
+  } catch (err) {
+    console.warn(
+      '[cloudflare-ai] Fallback failed:',
+      err instanceof Error ? err.message : String(err),
+    );
+    return null;
+  }
+}
 
 async function executeLightweightResearch(params: {
   prompt: string;
   schema: Record<string, unknown>;
-  apiKey?: string;
+  isBatch: boolean;
+  options?: ResearchRuntimeOptions;
 }): Promise<Record<string, unknown>> {
-  const ai = getAiClient(params.apiKey);
-  let lastError: unknown;
+  const ai = getAiClient(params.options?.apiKey);
+  let lastError: unknown = null;
 
-  for (const model of FREE_EXECUTION_MODELS) {
-    const thinkingConfig =
-      model === HYDROGEN_MODEL ? { thinkingLevel: ThinkingLevel.LOW } : undefined;
-
+  if (ai) {
     try {
       const response = await withTransientRetry(() =>
         ai.models.generateContent({
-          model,
+          model: LITE_MODEL,
           contents: params.prompt,
           config: {
             systemInstruction: SYSTEM_INSTRUCTION,
             responseMimeType: 'application/json',
             responseSchema: params.schema,
-            ...(thinkingConfig ? { thinkingConfig } : {}),
           },
         }),
       );
@@ -173,14 +293,37 @@ async function executeLightweightResearch(params: {
       return parseJsonSafely(response.text);
     } catch (err) {
       lastError = err;
-      if (isQuotaOrRateError(err)) {
-        continue;
+      if (!isQuotaOrRateError(err)) {
+        const msg = err instanceof Error ? err.message : '';
+        if (!msg.includes('NOT_FOUND') && !msg.includes('404')) {
+          throw err;
+        }
       }
-      throw err;
     }
   }
 
-  throw lastError;
+  const groqParsed = await tryGroqClassification({
+    prompt: params.prompt,
+    isBatch: params.isBatch,
+    groqApiKey: params.options?.groqApiKey,
+  });
+  if (groqParsed) {
+    return groqParsed;
+  }
+
+  const cfParsed = await tryCloudflareAiClassification({
+    prompt: params.prompt,
+    isBatch: params.isBatch,
+    ai: params.options?.ai,
+  });
+  if (cfParsed) {
+    return cfParsed;
+  }
+
+  if (lastError) {
+    throw lastError;
+  }
+  throw new Error('GEMINI_API_KEY is not configured in environment secrets.');
 }
 
 function normalizeRecord(raw: Record<string, unknown>, inputCompany: string) {
@@ -240,7 +383,7 @@ export async function handleSingleCompanyRequest(
     hint?: unknown;
     mode?: unknown;
   },
-  options?: { apiKey?: string },
+  options?: ResearchRuntimeOptions,
 ): Promise<{ status: number; payload: Record<string, unknown> }> {
   const company = typeof body?.company === 'string' ? body.company.trim() : '';
   const hint = typeof body?.hint === 'string' ? body.hint.trim() : '';
@@ -258,7 +401,8 @@ export async function handleSingleCompanyRequest(
     const parsed = await executeLightweightResearch({
       prompt,
       schema: classificationSchema,
-      apiKey: options?.apiKey,
+      isBatch: false,
+      options,
     });
 
     return {
@@ -276,7 +420,7 @@ export async function handleBatchCompaniesRequest(
     companies?: Array<{ company?: unknown; hint?: unknown }>;
     mode?: unknown;
   },
-  options?: { apiKey?: string },
+  options?: ResearchRuntimeOptions,
 ): Promise<{ status: number; payload: Record<string, unknown> }> {
   const rawList = Array.isArray(body?.companies) ? body.companies : [];
 
@@ -310,7 +454,8 @@ export async function handleBatchCompaniesRequest(
     const parsed = await executeLightweightResearch({
       prompt,
       schema: batchClassificationSchema,
-      apiKey: options?.apiKey,
+      isBatch: true,
+      options,
     });
 
     const rawResults = Array.isArray(parsed.results)

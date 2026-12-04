@@ -14,7 +14,37 @@ import type {
 import { exportResultsToCsv, parseCompanyInputText } from './utils/csv';
 
 const HISTORY_STORAGE_KEY = 'sectorscope_batch_history_v1';
-const FAST_BATCH_CHUNK_SIZE = 8;
+const RESULT_CACHE_STORAGE_KEY = 'earls_industry_cache_v1';
+const FAST_BATCH_CHUNK_SIZE = 20;
+const MAX_CACHED_COMPANIES = 2000;
+
+function makeCacheKey(company: string, hint: string): string {
+  return `${company.trim().toLowerCase()}::${hint.trim().toLowerCase()}`;
+}
+
+function loadResultCache(): Record<string, CompanyClassification> {
+  try {
+    const raw = localStorage.getItem(RESULT_CACHE_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, CompanyClassification>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveResultCache(cache: Record<string, CompanyClassification>): void {
+  try {
+    const entries = Object.entries(cache);
+    const trimmed =
+      entries.length > MAX_CACHED_COMPANIES
+        ? Object.fromEntries(entries.slice(entries.length - MAX_CACHED_COMPANIES))
+        : cache;
+    localStorage.setItem(RESULT_CACHE_STORAGE_KEY, JSON.stringify(trimmed));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
 
 async function safeParseJson(res: Response): Promise<Record<string, unknown> | null> {
   const text = await res.text();
@@ -225,6 +255,14 @@ export default function App() {
     runMode: ResearchMode,
     saveToHistoryOnComplete: boolean,
   ) => {
+    if (targetIds.size === 0) {
+      setItems(initialItems);
+      if (saveToHistoryOnComplete) {
+        saveBatchToHistory(initialItems, runMode);
+      }
+      return;
+    }
+
     const controller = new AbortController();
     abortControllerRef.current = controller;
     isStoppingRef.current = false;
@@ -265,6 +303,14 @@ export default function App() {
         workingItems = workingItems.map((it) => byId.get(it.id) ?? it);
         setItems(workingItems);
 
+        const cache = loadResultCache();
+        for (const u of updatedItems) {
+          if (u.status === 'completed' && u.result) {
+            cache[makeCacheKey(u.company, u.hint)] = u.result;
+          }
+        }
+        saveResultCache(cache);
+
         if (fatalError) {
           setBatchError(fatalError);
           controller.abort();
@@ -278,6 +324,12 @@ export default function App() {
 
         workingItems = workingItems.map((it, i) => (i === idx ? updated : it));
         setItems(workingItems);
+
+        if (updated.status === 'completed' && updated.result) {
+          const cache = loadResultCache();
+          cache[makeCacheKey(updated.company, updated.hint)] = updated.result;
+          saveResultCache(cache);
+        }
 
         if (
           updated.status === 'error' &&
@@ -294,7 +346,7 @@ export default function App() {
       }
 
       if (offset + chunkSize < queueIndices.length && !isStoppingRef.current) {
-        await new Promise((resolve) => setTimeout(resolve, 250));
+        await new Promise((resolve) => setTimeout(resolve, 500));
       }
     }
 
@@ -306,20 +358,37 @@ export default function App() {
     }
   };
 
+  const stageWithCache = (parsed: Array<{ company: string; hint: string }>) => {
+    const cache = loadResultCache();
+    const staged: CompanyQueueItem[] = parsed.map((row, index) => {
+      const cached = cache[makeCacheKey(row.company, row.hint)];
+      if (cached) {
+        return {
+          id: `row-${Date.now()}-${index}`,
+          company: row.company,
+          hint: row.hint,
+          status: 'completed',
+          result: cached,
+        };
+      }
+      return {
+        id: `row-${Date.now()}-${index}`,
+        company: row.company,
+        hint: row.hint,
+        status: 'queued',
+      };
+    });
+    const uncachedIds = new Set(staged.filter((i) => i.status === 'queued').map((i) => i.id));
+    return { staged, uncachedIds };
+  };
+
   const handleStartResearch = () => {
     const parsed = parseCompanyInputText(rawInput);
     if (parsed.length === 0) return;
 
-    const staged: CompanyQueueItem[] = parsed.map((row, index) => ({
-      id: `row-${Date.now()}-${index}`,
-      company: row.company,
-      hint: row.hint,
-      status: 'queued',
-    }));
-
+    const { staged, uncachedIds } = stageWithCache(parsed);
     setActiveView('workbench');
-    const allIds = new Set(staged.map((i) => i.id));
-    void runQueue(staged, allIds, 'fast', true);
+    void runQueue(staged, uncachedIds, 'fast', true);
   };
 
   const handleStopResearch = () => {
@@ -344,13 +413,17 @@ export default function App() {
     setItems((prev) =>
       prev.map((it) => {
         if (it.id !== id || !it.result) return it;
+        const updatedResult: CompanyClassification = {
+          ...it.result,
+          primaryIndustry: newIndustry,
+          manuallyEdited: true,
+        };
+        const cache = loadResultCache();
+        cache[makeCacheKey(it.company, it.hint)] = updatedResult;
+        saveResultCache(cache);
         return {
           ...it,
-          result: {
-            ...it.result,
-            primaryIndustry: newIndustry,
-            manuallyEdited: true,
-          },
+          result: updatedResult,
         };
       }),
     );
@@ -366,14 +439,8 @@ export default function App() {
     const sample = SAMPLE_DATASETS[0].rawInput;
     setRawInput(sample);
     const parsed = parseCompanyInputText(sample);
-    const staged: CompanyQueueItem[] = parsed.map((row, index) => ({
-      id: `row-${Date.now()}-${index}`,
-      company: row.company,
-      hint: row.hint,
-      status: 'queued',
-    }));
-    const allIds = new Set(staged.map((i) => i.id));
-    void runQueue(staged, allIds, 'fast', true);
+    const { staged, uncachedIds } = stageWithCache(parsed);
+    void runQueue(staged, uncachedIds, 'fast', true);
   };
 
   return (
