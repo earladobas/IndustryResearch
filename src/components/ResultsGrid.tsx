@@ -71,6 +71,8 @@ export function ResultsGrid({
   const [copiedCompanyId, setCopiedCompanyId] = useState<string | null>(null);
   const [copiedPromptId, setCopiedPromptId] = useState<string | null>(null);
   const [copiedConfidence, setCopiedConfidence] = useState<'Low' | 'Medium' | null>(null);
+  const [copiedAiBatch, setCopiedAiBatch] = useState<number | null>(null);
+  const [openGoogleAiTab, setOpenGoogleAiTab] = useState(false);
   const [pasteText, setPasteText] = useState('');
   const [pasteFeedback, setPasteFeedback] = useState<{
     matchedCount: number;
@@ -96,6 +98,13 @@ export function ResultsGrid({
     }
     return { total: items.length, completed, high, medium, low, review: medium + low, errors };
   }, [items]);
+
+  const pendingQuotaItems = useMemo(() => {
+    if (isRunning) return [];
+    const errorsFirst = items.filter((i) => i.status === 'error');
+    const queuedAfter = items.filter((i) => i.status === 'queued');
+    return [...errorsFirst, ...queuedAfter];
+  }, [items, isRunning]);
 
   const filteredItems = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -149,20 +158,24 @@ export function ResultsGrid({
     }
   };
 
-  const handleCopyConfidencePrompt = async (level: 'Low' | 'Medium') => {
-    const matching = items.filter(
-      (i) => i.status === 'completed' && i.result?.confidence === level,
-    );
-    if (matching.length === 0) return;
-
-    const companyLines = matching
+  const buildBatchPrompt = (targetItems: CompanyQueueItem[]): string => {
+    const companyLines = targetItems
       .map((it, idx) => {
         const name = it.result?.officialName || it.company;
         return it.hint ? `${idx + 1}. ${name} (${it.hint})` : `${idx + 1}. ${name}`;
       })
       .join('\n');
 
-    const prompt = `What industry does these company belongs to:\n${companyLines}\n\nOutput format (return ONLY one line per company, no extra commentary):\nCOMPANY | EXACT_ALLOWED_INDUSTRY | CONFIDENCE\n\nRules:\n- Use ONLY an exact string from Choices (Allowed Industries) below.\n- CONFIDENCE must be High, Medium, or Low.\n\nChoices (Allowed Industries):\n${ALLOWED_INDUSTRIES.join(', ')}`;
+    return `What industry does these company belongs to:\n${companyLines}\n\nOutput format (return ONLY one line per company, no extra commentary):\nCOMPANY | EXACT_ALLOWED_INDUSTRY | CONFIDENCE\n\nRules:\n- Use ONLY an exact string from Choices (Allowed Industries) below.\n- CONFIDENCE must be High, Medium, or Low.\n\nChoices (Allowed Industries):\n${ALLOWED_INDUSTRIES.join(', ')}`;
+  };
+
+  const handleCopyConfidencePrompt = async (level: 'Low' | 'Medium') => {
+    const matching = items.filter(
+      (i) => i.status === 'completed' && i.result?.confidence === level,
+    );
+    if (matching.length === 0) return;
+
+    const prompt = buildBatchPrompt(matching);
 
     try {
       await navigator.clipboard.writeText(prompt);
@@ -170,6 +183,23 @@ export function ResultsGrid({
       window.setTimeout(() => {
         setCopiedConfidence((prev) => (prev === level ? null : prev));
       }, 2000);
+    } catch {
+      // Clipboard fallback ignored if blocked
+    }
+  };
+
+  const handleCopyPendingBatchForGoogleAi = async () => {
+    const batch = pendingQuotaItems.slice(0, 8);
+    if (batch.length === 0) return;
+
+    const prompt = buildBatchPrompt(batch);
+
+    try {
+      await navigator.clipboard.writeText(prompt);
+      setCopiedAiBatch(batch.length);
+      window.setTimeout(() => {
+        setCopiedAiBatch(null);
+      }, 2500);
     } catch {
       // Clipboard fallback ignored if blocked
     }
@@ -304,6 +334,71 @@ export function ResultsGrid({
                   <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
                   <span>Retry Failed ({stats.errors})</span>
                 </button>
+              )}
+
+              {pendingQuotaItems.length > 0 && !isRunning && (
+                <div className="inline-flex items-center rounded-md border border-blue-200 bg-blue-50/70">
+                  {openGoogleAiTab ? (
+                    <a
+                      href="https://www.google.com/search?udm=50"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      onClick={() => void handleCopyPendingBatchForGoogleAi()}
+                      title={`Copy the next ${Math.min(8, pendingQuotaItems.length)} unfinished companies and open Google Search AI Mode in a new tab`}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-blue-800 hover:bg-blue-100 rounded-l-md whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      {copiedAiBatch !== null ? (
+                        <>
+                          <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>Copied {copiedAiBatch} &amp; Opened Google AI</span>
+                        </>
+                      ) : (
+                        <>
+                          <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>
+                            Google AI: Next {Math.min(8, pendingQuotaItems.length)} (
+                            {pendingQuotaItems.length} left)
+                          </span>
+                        </>
+                      )}
+                    </a>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyPendingBatchForGoogleAi()}
+                      title={`Copy the next ${Math.min(8, pendingQuotaItems.length)} unfinished companies with the prompt (does not open a new tab)`}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-blue-800 hover:bg-blue-100 rounded-l-md whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      {copiedAiBatch !== null ? (
+                        <>
+                          <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>Copied {copiedAiBatch} Prompt</span>
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>
+                            Copy Next {Math.min(8, pendingQuotaItems.length)} (
+                            {pendingQuotaItems.length} left)
+                          </span>
+                        </>
+                      )}
+                    </button>
+                  )}
+
+                  <label
+                    title="When checked, clicking also opens Google Search AI Mode in a new tab"
+                    className="inline-flex items-center gap-1.5 border-l border-blue-200 px-2.5 py-1.5 text-[11px] font-medium text-blue-800 hover:bg-blue-100/70 rounded-r-md cursor-pointer select-none whitespace-nowrap"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={openGoogleAiTab}
+                      onChange={(e) => setOpenGoogleAiTab(e.target.checked)}
+                      className="h-3 w-3 rounded border-blue-300 text-blue-700 focus:ring-blue-600 cursor-pointer"
+                    />
+                    <span>Open tab</span>
+                  </label>
+                </div>
               )}
 
               {stats.low > 0 && (
