@@ -12,6 +12,10 @@ import type {
   ResearchMode,
 } from './types/research';
 import { exportResultsToCsv, parseCompanyInputText } from './utils/csv';
+import {
+  parseExternalClassifications,
+  type ExternalParseOutcome,
+} from './utils/externalImport';
 
 const HISTORY_STORAGE_KEY = 'sectorscope_batch_history_v1';
 const RESULT_CACHE_STORAGE_KEY = 'earls_industry_cache_v1';
@@ -460,17 +464,6 @@ export default function App() {
     void runQueue(items, failedIds, 'fast', false);
   };
 
-  const handleReclassifyByConfidence = (level: 'Low' | 'Medium') => {
-    if (isRunning) return;
-    const targetIds = new Set(
-      items
-        .filter((i) => i.status === 'completed' && i.result?.confidence === level)
-        .map((i) => i.id),
-    );
-    if (targetIds.size === 0) return;
-    void runQueue(items, targetIds, 'fast', false);
-  };
-
   const handleUpdateIndustry = (id: string, newIndustry: string) => {
     setItems((prev) =>
       prev.map((it) => {
@@ -489,6 +482,42 @@ export default function App() {
         };
       }),
     );
+  };
+
+  const handleApplyExternalResults = (rawText: string): ExternalParseOutcome => {
+    const outcome = parseExternalClassifications(rawText, items);
+    if (outcome.matchedCount === 0) {
+      return outcome;
+    }
+
+    const nowIso = new Date().toISOString();
+    const cache = loadResultCache();
+
+    setItems((prev) =>
+      prev.map((it) => {
+        const update = outcome.updatesById.get(it.id);
+        if (!update) return it;
+        const updatedResult: CompanyClassification = {
+          inputQuery: it.company,
+          officialName: it.result?.officialName || it.company,
+          primaryIndustry: update.primaryIndustry,
+          confidence: update.confidence,
+          notes: it.result?.notes || 'Updated from pasted external classification.',
+          researchedAt: nowIso,
+          manuallyEdited: true,
+        };
+        cache[makeCacheKey(it.company, it.hint)] = updatedResult;
+        return {
+          ...it,
+          status: 'completed',
+          error: undefined,
+          result: updatedResult,
+        };
+      }),
+    );
+
+    saveResultCache(cache);
+    return outcome;
   };
 
   const handleClearResults = () => {
@@ -563,8 +592,8 @@ export default function App() {
                 isRunning={isRunning}
                 onRetryRow={handleRetryRow}
                 onRetryAllFailed={handleRetryAllFailed}
-                onReclassifyByConfidence={handleReclassifyByConfidence}
                 onUpdateIndustry={handleUpdateIndustry}
+                onApplyExternalResults={handleApplyExternalResults}
                 onClearResults={handleClearResults}
                 onLoadSample={handleLoadSample}
               />

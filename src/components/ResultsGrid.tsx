@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import type { CompanyQueueItem, ConfidenceLevel } from '../types/research';
 import { ALLOWED_INDUSTRIES } from '../data/allowedIndustries';
+import type { ExternalParseOutcome } from '../utils/externalImport';
 
 type ConfidenceFilter = 'all' | 'high' | 'review' | 'error';
 
@@ -22,8 +23,8 @@ interface ResultsGridProps {
   isRunning: boolean;
   onRetryRow: (id: string) => void;
   onRetryAllFailed: () => void;
-  onReclassifyByConfidence: (level: 'Low' | 'Medium') => void;
   onUpdateIndustry: (id: string, newIndustry: string) => void;
+  onApplyExternalResults: (rawText: string) => ExternalParseOutcome;
   onClearResults: () => void;
   onLoadSample: () => void;
 }
@@ -58,8 +59,8 @@ export function ResultsGrid({
   isRunning,
   onRetryRow,
   onRetryAllFailed,
-  onReclassifyByConfidence,
   onUpdateIndustry,
+  onApplyExternalResults,
   onClearResults,
   onLoadSample,
 }: ResultsGridProps) {
@@ -69,6 +70,12 @@ export function ResultsGrid({
   const [copiedCount, setCopiedCount] = useState<number | null>(null);
   const [copiedCompanyId, setCopiedCompanyId] = useState<string | null>(null);
   const [copiedPromptId, setCopiedPromptId] = useState<string | null>(null);
+  const [copiedConfidence, setCopiedConfidence] = useState<'Low' | 'Medium' | null>(null);
+  const [pasteText, setPasteText] = useState('');
+  const [pasteFeedback, setPasteFeedback] = useState<{
+    matchedCount: number;
+    unmatchedLines: string[];
+  } | null>(null);
 
   const stats = useMemo(() => {
     let completed = 0;
@@ -130,7 +137,7 @@ export function ResultsGrid({
   };
 
   const handleCopyGooglePrompt = async (id: string, companyName: string) => {
-    const prompt = `What industry does this belong ${companyName}, which among these Industry (${ALLOWED_INDUSTRIES.join(', ')})`;
+    const prompt = `What industry does this belong ${companyName}, which among these Industry (${ALLOWED_INDUSTRIES.join(', ')}).\n\nFormat your answer as a single line:\n${companyName} | EXACT_ALLOWED_INDUSTRY | CONFIDENCE (High, Medium, or Low)`;
     try {
       await navigator.clipboard.writeText(prompt);
       setCopiedPromptId(id);
@@ -140,6 +147,42 @@ export function ResultsGrid({
     } catch {
       // Clipboard fallback ignored if blocked
     }
+  };
+
+  const handleCopyConfidencePrompt = async (level: 'Low' | 'Medium') => {
+    const matching = items.filter(
+      (i) => i.status === 'completed' && i.result?.confidence === level,
+    );
+    if (matching.length === 0) return;
+
+    const companyLines = matching
+      .map((it, idx) => {
+        const name = it.result?.officialName || it.company;
+        return it.hint ? `${idx + 1}. ${name} (${it.hint})` : `${idx + 1}. ${name}`;
+      })
+      .join('\n');
+
+    const prompt = `What industry does these company belongs to:\n${companyLines}\n\nOutput format (return ONLY one line per company, no extra commentary):\nCOMPANY | EXACT_ALLOWED_INDUSTRY | CONFIDENCE\n\nRules:\n- Use ONLY an exact string from Choices (Allowed Industries) below.\n- CONFIDENCE must be High, Medium, or Low.\n\nChoices (Allowed Industries):\n${ALLOWED_INDUSTRIES.join(', ')}`;
+
+    try {
+      await navigator.clipboard.writeText(prompt);
+      setCopiedConfidence(level);
+      window.setTimeout(() => {
+        setCopiedConfidence((prev) => (prev === level ? null : prev));
+      }, 2000);
+    } catch {
+      // Clipboard fallback ignored if blocked
+    }
+  };
+
+  const handleApplyPastedResults = () => {
+    if (!pasteText.trim()) return;
+    const outcome = onApplyExternalResults(pasteText);
+    setPasteFeedback({
+      matchedCount: outcome.matchedCount,
+      unmatchedLines: outcome.unmatchedLines,
+    });
+    setPasteText('');
   };
 
   const handleCopyIndustries = async () => {
@@ -263,25 +306,45 @@ export function ResultsGrid({
                 </button>
               )}
 
-              {stats.low > 0 && !isRunning && (
+              {stats.low > 0 && (
                 <button
                   type="button"
-                  onClick={() => onReclassifyByConfidence('Low')}
+                  onClick={() => void handleCopyConfidencePrompt('Low')}
+                  title="Copy all Low-confidence companies with the allowed industries prompt (0 API requests)"
                   className="inline-flex items-center gap-1.5 rounded-md border border-red-200 bg-red-50 px-3 py-1.5 text-xs font-medium text-red-700 hover:bg-red-100 whitespace-nowrap shrink-0 cursor-pointer"
                 >
-                  <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>Re-classify Low ({stats.low})</span>
+                  {copiedConfidence === 'Low' ? (
+                    <>
+                      <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Copied Low Prompt ({stats.low})</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Copy Low Prompt ({stats.low})</span>
+                    </>
+                  )}
                 </button>
               )}
 
-              {stats.medium > 0 && !isRunning && (
+              {stats.medium > 0 && (
                 <button
                   type="button"
-                  onClick={() => onReclassifyByConfidence('Medium')}
+                  onClick={() => void handleCopyConfidencePrompt('Medium')}
+                  title="Copy all Medium-confidence companies with the allowed industries prompt (0 API requests)"
                   className="inline-flex items-center gap-1.5 rounded-md border border-amber-200 bg-amber-50 px-3 py-1.5 text-xs font-medium text-amber-800 hover:bg-amber-100 whitespace-nowrap shrink-0 cursor-pointer"
                 >
-                  <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>Re-classify Medium ({stats.medium})</span>
+                  {copiedConfidence === 'Medium' ? (
+                    <>
+                      <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Copied Medium Prompt ({stats.medium})</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Copy Medium Prompt ({stats.medium})</span>
+                    </>
+                  )}
                 </button>
               )}
 
@@ -315,6 +378,60 @@ export function ResultsGrid({
                   <span>Clear</span>
                 </button>
               )}
+            </div>
+          </div>
+
+          <div className="rounded-lg border border-slate-200 bg-white p-4 space-y-2.5">
+            <div>
+              <h3 className="text-xs font-semibold text-slate-900">
+                Paste External Results
+              </h3>
+              <p className="mt-0.5 text-xs text-slate-500">
+                Paste lines formatted as{' '}
+                <span className="font-mono text-slate-700">
+                  COMPANY | INDUSTRY | CONFIDENCE
+                </span>{' '}
+                (confidence is optional and defaults to High). Matching companies are updated
+                and cached automatically.
+              </p>
+            </div>
+
+            <textarea
+              rows={3}
+              value={pasteText}
+              onChange={(e) => setPasteText(e.target.value)}
+              placeholder={'DOOA HAIR AND BEAUTY LIMITED | Cosmetics, Beauty Supply & Personal Care Products | High\nDR PAWPAW LIMITED | Cosmetics, Beauty Supply & Personal Care Products | High'}
+              className="w-full rounded-md border border-slate-200 bg-slate-50/50 px-3 py-2 font-mono text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:bg-white focus:outline-none focus:ring-1 focus:ring-blue-600"
+            />
+
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="text-xs">
+                {pasteFeedback && (
+                  <span
+                    className={
+                      pasteFeedback.matchedCount > 0
+                        ? 'text-emerald-700 font-medium'
+                        : 'text-amber-700 font-medium'
+                    }
+                  >
+                    Updated {pasteFeedback.matchedCount}{' '}
+                    {pasteFeedback.matchedCount === 1 ? 'company' : 'companies'}
+                    {pasteFeedback.unmatchedLines.length > 0
+                      ? ` (${pasteFeedback.unmatchedLines.length} unmatched).`
+                      : '.'}
+                  </span>
+                )}
+              </div>
+
+              <button
+                type="button"
+                disabled={!pasteText.trim() || isRunning}
+                onClick={handleApplyPastedResults}
+                className="inline-flex items-center gap-1.5 rounded-md bg-blue-700 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-blue-800 disabled:cursor-not-allowed disabled:bg-slate-200 disabled:text-slate-500 whitespace-nowrap cursor-pointer"
+              >
+                <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Apply to List</span>
+              </button>
             </div>
           </div>
 
